@@ -1,0 +1,15 @@
+#ifndef LISTENER_H
+#define LISTENER_H
+
+#include <stdint.h>
+#include "../net/conn.h"
+#include "../lb/strategy.h"
+
+typedef struct listener listener_t;
+
+listener_t* listener_create(const char *host, uint16_t port, lb_state_t *lb_state);
+void listener_destroy(listener_t *conn);
+int listener_run(listener_t *listener);
+int listener_get_fd(listener_t *listener);
+
+#endif

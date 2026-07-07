@@ -1,0 +1,74 @@
+#include "conn.h"
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+conn_t* conn_create(int client_fd) {
+    conn_t *conn = calloc(1, sizeof(conn_t));
+    if (!conn) {
+        return NULL;
+    }
+    
+    conn->client_fd = client_fd;
+    conn->backend_fd = -1;
+    conn->state = CONN_STATE_READING_HEADERS;
+    
+    ring_buffer_init(&conn->client_read_buf);
+    ring_buffer_init(&conn->client_write_buf);
+    ring_buffer_init(&conn->backend_read_buf);
+    ring_buffer_init(&conn->backend_write_buf);
+    
+    http_request_init(&conn->request);
+    http_response_init(&conn->response);
+    chunk_parser_init(&conn->chunk_parser);
+    
+    conn->body_bytes_read = 0;
+    conn->body_bytes_written = 0;
+    conn->events = 0;
+    conn->next = NULL;
+    
+    return conn;
+}
+
+void conn_destroy(conn_t *conn) {
+    if (!conn) {
+        return;
+    }
+    
+    if (conn->client_fd >= 0) {
+        close(conn->client_fd);
+    }
+    
+    if (conn->backend_fd >= 0) {
+        close(conn->backend_fd);
+    }
+    
+    free(conn);
+}
+
+void conn_reset(conn_t *conn) {
+    if (!conn) {
+        return;
+    }
+    
+    conn->state = CONN_STATE_READING_HEADERS;
+    ring_buffer_reset(&conn->client_read_buf);
+    ring_buffer_reset(&conn->client_write_buf);
+    ring_buffer_reset(&conn->backend_read_buf);
+    ring_buffer_reset(&conn->backend_write_buf);
+    
+    http_request_init(&conn->request);
+    http_response_init(&conn->response);
+    chunk_parser_init(&conn->chunk_parser);
+    
+    conn->body_bytes_read = 0;
+    conn->body_bytes_written = 0;
+}
+
+bool conn_has_client_data(conn_t *conn) {
+    return ring_buffer_read_available(&conn->client_read_buf) > 0;
+}
+
+bool conn_has_backend_data(conn_t *conn) {
+    return ring_buffer_read_available(&conn->backend_read_buf) > 0;
+}
