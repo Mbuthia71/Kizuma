@@ -69,7 +69,7 @@ static struct backend* rr_pick(lb_state_t *state) {
         struct backend *backend = config_get_backend(state->config, data->current);
         data->current = (data->current + 1) % backend_count;
         
-        if (backend && backend->alive) {
+        if (backend && atomic_load(&backend->alive)) {
             return backend;
         }
         attempts++;
@@ -80,13 +80,13 @@ static struct backend* rr_pick(lb_state_t *state) {
 
 static void rr_mark_down(lb_state_t *state, struct backend *backend) {
     if (backend) {
-        backend->alive = 0;
+        atomic_store(&backend->alive, 0);
     }
 }
 
 static void rr_mark_up(lb_state_t *state, struct backend *backend) {
     if (backend) {
-        backend->alive = 1;
+        atomic_store(&backend->alive, 1);
     }
 }
 
@@ -128,10 +128,11 @@ static struct backend* lc_pick(lb_state_t *state) {
     
     struct backend *best = NULL;
     int min_conns = -1;
+    int best_index = -1;
     
     for (int i = 0; i < backend_count; i++) {
         struct backend *backend = config_get_backend(state->config, i);
-        if (!backend || !backend->alive) {
+        if (!backend || !atomic_load(&backend->alive)) {
             continue;
         }
         
@@ -139,17 +140,12 @@ static struct backend* lc_pick(lb_state_t *state) {
         if (min_conns == -1 || conns < min_conns) {
             min_conns = conns;
             best = backend;
+            best_index = i;
         }
     }
     
-    if (best) {
-        for (int i = 0; i < backend_count; i++) {
-            struct backend *backend = config_get_backend(state->config, i);
-            if (backend == best) {
-                data->conns[i]++;
-                break;
-            }
-        }
+    if (best && best_index >= 0) {
+        data->conns[best_index]++;
     }
     
     return best;
@@ -157,13 +153,13 @@ static struct backend* lc_pick(lb_state_t *state) {
 
 static void lc_mark_down(lb_state_t *state, struct backend *backend) {
     if (backend) {
-        backend->alive = 0;
+        atomic_store(&backend->alive, 0);
     }
 }
 
 static void lc_mark_up(lb_state_t *state, struct backend *backend) {
     if (backend) {
-        backend->alive = 1;
+        atomic_store(&backend->alive, 1);
     }
 }
 

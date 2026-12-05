@@ -21,6 +21,7 @@ struct listener {
     uint16_t port;
     conn_t *conn_list;
     lb_state_t *lb_state;
+    volatile bool running;
 };
 
 static int set_nonblocking(int fd) {
@@ -41,6 +42,7 @@ listener_t* listener_create(const char *host, uint16_t port, lb_state_t *lb_stat
     listener->port = port;
     listener->conn_list = NULL;
     listener->lb_state = lb_state;
+    listener->running = true;
     
     listener->listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (listener->listen_fd < 0) {
@@ -90,9 +92,10 @@ listener_t* listener_create(const char *host, uint16_t port, lb_state_t *lb_stat
         return NULL;
     }
     
+    static event_context_t listener_ctx = { .type = EVENT_TYPE_LISTENER, .conn = NULL };
     struct epoll_event ev;
     ev.events = EPOLLIN | EPOLLET;
-    ev.data.fd = listener->listen_fd;
+    ev.data.ptr = &listener_ctx;
     if (epoll_ctl(listener->epoll_fd, EPOLL_CTL_ADD, listener->listen_fd, &ev) < 0) {
         LOG_ERROR("Failed to add listen socket to epoll: %s", strerror(errno));
         close(listener->epoll_fd);
@@ -132,6 +135,13 @@ int listener_get_fd(listener_t *listener) {
     return listener->listen_fd;
 }
 
+void listener_stop(listener_t *listener) {
+    if (!listener) {
+        return;
+    }
+    listener->running = false;
+}
+
 static void handle_accept(listener_t *listener) {
     struct sockaddr_in client_addr;
     socklen_t client_len = sizeof(client_addr);
@@ -159,9 +169,13 @@ static void handle_accept(listener_t *listener) {
             continue;
         }
         
+        conn->lb_state = listener->lb_state;
+        conn->client_ctx.type = EVENT_TYPE_CLIENT;
+        conn->client_ctx.conn = conn;
+        
         struct epoll_event ev;
         ev.events = EPOLLIN | EPOLLET;
-        ev.data.ptr = conn;
+        ev.data.ptr = &conn->client_ctx;
         if (epoll_ctl(listener->epoll_fd, EPOLL_CTL_ADD, client_fd, &ev) < 0) {
             LOG_ERROR("Failed to add client socket to epoll: %s", strerror(errno));
             conn_destroy(conn);
@@ -205,80 +219,130 @@ static int connect_to_backend(struct backend *backend) {
 static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t events) {
     if (events & EPOLLIN) {
         char buf[4096];
-        ssize_t n = read(conn->client_fd, buf, sizeof(buf));
+        ssize_t total_read = 0;
         
-        if (n < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        while (1) {
+            ssize_t n = read(conn->client_fd, buf, sizeof(buf));
+            
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
                 LOG_ERROR("Read error on client fd %d: %s", conn->client_fd, strerror(errno));
                 conn->state = CONN_STATE_ERROR;
+                return;
+            } else if (n == 0) {
+                LOG_INFO("Client closed connection (fd=%d)", conn->client_fd);
+                conn->state = CONN_STATE_DONE;
+                return;
             }
-        } else if (n == 0) {
-            LOG_INFO("Client closed connection (fd=%d)", conn->client_fd);
-            conn->state = CONN_STATE_DONE;
-        } else {
+            
+            total_read += n;
             size_t written = ring_buffer_write(&conn->client_read_buf, buf, n);
             LOG_DEBUG("Read %zd bytes from client fd %d (wrote %zu to buffer)", n, conn->client_fd, written);
             
-            if (conn->state == CONN_STATE_READING_HEADERS) {
-                char peek_buf[8192];
-                size_t peek_len = ring_buffer_read_available(&conn->client_read_buf);
-                if (peek_len > sizeof(peek_buf)) {
-                    peek_len = sizeof(peek_buf);
-                }
+            if (written < (size_t)n) {
+                LOG_WARN("Client read buffer full, data dropped");
+            }
+        }
+        
+        if (total_read > 0 && conn->state == CONN_STATE_READING_HEADERS) {
+            char peek_buf[8192];
+            size_t peek_len = ring_buffer_read_available(&conn->client_read_buf);
+            if (peek_len > sizeof(peek_buf)) {
+                peek_len = sizeof(peek_buf);
+            }
+            
+            size_t copied = 0;
+            for (size_t i = 0; i < peek_len; i++) {
+                char c;
+                ring_buffer_read(&conn->client_read_buf, &c, 1);
+                peek_buf[copied++] = c;
+                ring_buffer_write(&conn->client_write_buf, &c, 1);
+            }
+            
+            size_t bytes_consumed = 0;
+            http_parse_result_t result = http_parse_request(peek_buf, copied, &conn->request, &bytes_consumed);
+            
+            if (result == HTTP_PARSE_OK) {
+                LOG_DEBUG("Parsed request: %s %s", conn->request.method, conn->request.path);
                 
-                size_t copied = 0;
-                for (size_t i = 0; i < peek_len; i++) {
-                    char c;
-                    ring_buffer_read(&conn->client_read_buf, &c, 1);
-                    peek_buf[copied++] = c;
-                    ring_buffer_write(&conn->client_write_buf, &c, 1);
-                }
-                
-                size_t bytes_consumed = 0;
-                http_parse_result_t result = http_parse_request(peek_buf, copied, &conn->request, &bytes_consumed);
-                
-                if (result == HTTP_PARSE_OK) {
-                    LOG_DEBUG("Parsed request: %s %s", conn->request.method, conn->request.path);
-                    
-                    struct backend *backend = lb_pick_backend(listener->lb_state);
-                    if (!backend) {
-                        LOG_ERROR("No available backends");
-                        conn->state = CONN_STATE_ERROR;
-                        return;
-                    }
-                    
-                    conn->backend_fd = connect_to_backend(backend);
-                    if (conn->backend_fd < 0) {
-                        LOG_ERROR("Failed to connect to backend %s:%d", backend->host, backend->port);
-                        lb_mark_backend_down(listener->lb_state, backend);
-                        conn->state = CONN_STATE_ERROR;
-                        return;
-                    }
-                    
-                    LOG_INFO("Connected to backend %s:%d (fd=%d)", backend->host, backend->port, conn->backend_fd);
-                    
-                    struct epoll_event ev;
-                    ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
-                    ev.data.ptr = conn;
-                    if (epoll_ctl(listener->epoll_fd, EPOLL_CTL_ADD, conn->backend_fd, &ev) < 0) {
-                        LOG_ERROR("Failed to add backend socket to epoll");
-                        close(conn->backend_fd);
-                        conn->backend_fd = -1;
-                        conn->state = CONN_STATE_ERROR;
-                        return;
-                    }
-                    
-                    conn->state = CONN_STATE_FORWARDING;
-                } else if (result == HTTP_PARSE_ERROR) {
-                    LOG_ERROR("HTTP parse error");
+                struct backend *backend = lb_pick_backend(listener->lb_state);
+                if (!backend) {
+                    LOG_ERROR("No available backends");
                     conn->state = CONN_STATE_ERROR;
+                    return;
                 }
+                
+                int backend_count = config_get_backend_count(listener->lb_state->config);
+                for (int i = 0; i < backend_count; i++) {
+                    if (config_get_backend(listener->lb_state->config, i) == backend) {
+                        conn->backend_index = i;
+                        break;
+                    }
+                }
+                
+                conn->backend_fd = connect_to_backend(backend);
+                if (conn->backend_fd < 0) {
+                    LOG_ERROR("Failed to connect to backend %s:%d", backend->host, backend->port);
+                    lb_mark_backend_down(listener->lb_state, backend);
+                    conn->state = CONN_STATE_ERROR;
+                    return;
+                }
+                
+                LOG_INFO("Initiated connection to backend %s:%d (fd=%d)", backend->host, backend->port, conn->backend_fd);
+                
+                conn->backend_ctx.type = EVENT_TYPE_BACKEND;
+                conn->backend_ctx.conn = conn;
+                
+                struct epoll_event ev;
+                ev.events = EPOLLOUT | EPOLLET;
+                ev.data.ptr = &conn->backend_ctx;
+                if (epoll_ctl(listener->epoll_fd, EPOLL_CTL_ADD, conn->backend_fd, &ev) < 0) {
+                    LOG_ERROR("Failed to add backend socket to epoll");
+                    close(conn->backend_fd);
+                    conn->backend_fd = -1;
+                    conn->state = CONN_STATE_ERROR;
+                    return;
+                }
+                
+                conn->state = CONN_STATE_CONNECTING_BACKEND;
+            } else if (result == HTTP_PARSE_ERROR) {
+                LOG_ERROR("HTTP parse error");
+                conn->state = CONN_STATE_ERROR;
             }
         }
     }
     
     if (events & EPOLLOUT) {
-        if (conn->state == CONN_STATE_FORWARDING && conn->backend_fd >= 0) {
+        if (conn->state == CONN_STATE_CONNECTING_BACKEND && conn->backend_fd >= 0) {
+            int error = 0;
+            socklen_t len = sizeof(error);
+            if (getsockopt(conn->backend_fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0) {
+                LOG_ERROR("getsockopt failed for backend fd %d", conn->backend_fd);
+                conn->state = CONN_STATE_ERROR;
+                return;
+            }
+            
+            if (error != 0) {
+                LOG_ERROR("Backend connection failed: %s", strerror(error));
+                conn->state = CONN_STATE_ERROR;
+                return;
+            }
+            
+            LOG_INFO("Backend connection established (fd=%d)", conn->backend_fd);
+            
+            struct epoll_event ev;
+            ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
+            ev.data.ptr = &conn->backend_ctx;
+            if (epoll_ctl(listener->epoll_fd, EPOLL_CTL_MOD, conn->backend_fd, &ev) < 0) {
+                LOG_ERROR("Failed to modify backend socket events");
+                conn->state = CONN_STATE_ERROR;
+                return;
+            }
+            
+            conn->state = CONN_STATE_FORWARDING;
+        } else if (conn->state == CONN_STATE_FORWARDING && conn->backend_fd >= 0) {
             if (conn_has_client_data(conn)) {
                 char buf[4096];
                 size_t to_read = ring_buffer_read_available(&conn->client_read_buf);
@@ -290,11 +354,19 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
                 ssize_t sent = write(conn->backend_fd, buf, n);
                 
                 if (sent < 0) {
-                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        ring_buffer_write(&conn->client_read_buf, buf, n);
+                        conn->backend_needs_write = true;
+                    } else {
                         LOG_ERROR("Write error on backend fd %d: %s", conn->backend_fd, strerror(errno));
                         conn->state = CONN_STATE_ERROR;
                     }
+                } else if ((size_t)sent < n) {
+                    ring_buffer_write(&conn->client_read_buf, buf + sent, n - sent);
+                    conn->backend_needs_write = true;
+                    LOG_DEBUG("Partial write to backend fd %d: %zd/%zu bytes", conn->backend_fd, sent, n);
                 } else {
+                    conn->backend_needs_write = false;
                     LOG_DEBUG("Wrote %zd bytes to backend fd %d", sent, conn->backend_fd);
                 }
             } else {
@@ -311,11 +383,19 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
             ssize_t sent = write(conn->client_fd, buf, n);
             
             if (sent < 0) {
-                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    ring_buffer_write(&conn->backend_read_buf, buf, n);
+                    conn->client_needs_write = true;
+                } else {
                     LOG_ERROR("Write error on client fd %d: %s", conn->client_fd, strerror(errno));
                     conn->state = CONN_STATE_ERROR;
                 }
+            } else if ((size_t)sent < n) {
+                ring_buffer_write(&conn->backend_read_buf, buf + sent, n - sent);
+                conn->client_needs_write = true;
+                LOG_DEBUG("Partial write to client fd %d: %zd/%zu bytes", conn->client_fd, sent, n);
             } else {
+                conn->client_needs_write = false;
                 LOG_DEBUG("Wrote %zd bytes to client fd %d", sent, conn->client_fd);
             }
         }
@@ -330,47 +410,59 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
 static void handle_backend_event(listener_t *listener, conn_t *conn, uint32_t events) {
     if (events & EPOLLIN) {
         char buf[4096];
-        ssize_t n = read(conn->backend_fd, buf, sizeof(buf));
+        ssize_t total_read = 0;
         
-        if (n < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        while (1) {
+            ssize_t n = read(conn->backend_fd, buf, sizeof(buf));
+            
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
                 LOG_ERROR("Read error on backend fd %d: %s", conn->backend_fd, strerror(errno));
                 conn->state = CONN_STATE_ERROR;
+                return;
+            } else if (n == 0) {
+                LOG_INFO("Backend closed connection (fd=%d)", conn->backend_fd);
+                conn->state = CONN_STATE_DONE;
+                return;
             }
-        } else if (n == 0) {
-            LOG_INFO("Backend closed connection (fd=%d)", conn->backend_fd);
-            conn->state = CONN_STATE_DONE;
-        } else {
+            
+            total_read += n;
             size_t written = ring_buffer_write(&conn->backend_read_buf, buf, n);
             LOG_DEBUG("Read %zd bytes from backend fd %d (wrote %zu to buffer)", n, conn->backend_fd, written);
             
-            if (conn->state == CONN_STATE_WAITING_BACKEND_RESPONSE) {
-                conn->state = CONN_STATE_READING_RESPONSE_HEADERS;
-                
-                char peek_buf[8192];
-                size_t peek_len = ring_buffer_read_available(&conn->backend_read_buf);
-                if (peek_len > sizeof(peek_buf)) {
-                    peek_len = sizeof(peek_buf);
-                }
-                
-                size_t copied = 0;
-                for (size_t i = 0; i < peek_len; i++) {
-                    char c;
-                    ring_buffer_read(&conn->backend_read_buf, &c, 1);
-                    peek_buf[copied++] = c;
-                    ring_buffer_write(&conn->backend_write_buf, &c, 1);
-                }
-                
-                size_t bytes_consumed = 0;
-                http_parse_result_t result = http_parse_response(peek_buf, copied, &conn->response, &bytes_consumed);
-                
-                if (result == HTTP_PARSE_OK) {
-                    LOG_DEBUG("Parsed response: %d %s", conn->response.status_code, conn->response.reason);
-                    conn->state = CONN_STATE_READING_RESPONSE_BODY;
-                } else if (result == HTTP_PARSE_ERROR) {
-                    LOG_ERROR("HTTP response parse error");
-                    conn->state = CONN_STATE_ERROR;
-                }
+            if (written < (size_t)n) {
+                LOG_WARN("Backend read buffer full, data dropped");
+            }
+        }
+        
+        if (total_read > 0 && conn->state == CONN_STATE_WAITING_BACKEND_RESPONSE) {
+            conn->state = CONN_STATE_READING_RESPONSE_HEADERS;
+            
+            char peek_buf[8192];
+            size_t peek_len = ring_buffer_read_available(&conn->backend_read_buf);
+            if (peek_len > sizeof(peek_buf)) {
+                peek_len = sizeof(peek_buf);
+            }
+            
+            size_t copied = 0;
+            for (size_t i = 0; i < peek_len; i++) {
+                char c;
+                ring_buffer_read(&conn->backend_read_buf, &c, 1);
+                peek_buf[copied++] = c;
+                ring_buffer_write(&conn->backend_write_buf, &c, 1);
+            }
+            
+            size_t bytes_consumed = 0;
+            http_parse_result_t result = http_parse_response(peek_buf, copied, &conn->response, &bytes_consumed);
+            
+            if (result == HTTP_PARSE_OK) {
+                LOG_DEBUG("Parsed response: %d %s", conn->response.status_code, conn->response.reason);
+                conn->state = CONN_STATE_READING_RESPONSE_BODY;
+            } else if (result == HTTP_PARSE_ERROR) {
+                LOG_ERROR("HTTP response parse error");
+                conn->state = CONN_STATE_ERROR;
             }
         }
     }
@@ -387,11 +479,19 @@ static void handle_backend_event(listener_t *listener, conn_t *conn, uint32_t ev
             ssize_t sent = write(conn->backend_fd, buf, n);
             
             if (sent < 0) {
-                if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    ring_buffer_write(&conn->client_read_buf, buf, n);
+                    conn->backend_needs_write = true;
+                } else {
                     LOG_ERROR("Write error on backend fd %d: %s", conn->backend_fd, strerror(errno));
                     conn->state = CONN_STATE_ERROR;
                 }
+            } else if ((size_t)sent < n) {
+                ring_buffer_write(&conn->client_read_buf, buf + sent, n - sent);
+                conn->backend_needs_write = true;
+                LOG_DEBUG("Partial write to backend fd %d: %zd/%zu bytes", conn->backend_fd, sent, n);
             } else {
+                conn->backend_needs_write = false;
                 LOG_DEBUG("Wrote %zd bytes to backend fd %d", sent, conn->backend_fd);
             }
         }
@@ -408,7 +508,7 @@ int listener_run(listener_t *listener) {
     
     LOG_INFO("Starting event loop on %s:%d", listener->host, listener->port);
     
-    while (1) {
+    while (listener->running) {
         int nfds = epoll_wait(listener->epoll_fd, events, MAX_EVENTS, -1);
         if (nfds < 0) {
             if (errno == EINTR) {
@@ -419,15 +519,17 @@ int listener_run(listener_t *listener) {
         }
         
         for (int i = 0; i < nfds; i++) {
-            if (events[i].data.fd == listener->listen_fd) {
+            event_context_t *ctx = (event_context_t*)events[i].data.ptr;
+            if (!ctx) {
+                continue;
+            }
+            
+            if (ctx->type == EVENT_TYPE_LISTENER) {
                 handle_accept(listener);
-            } else {
-                conn_t *conn = (conn_t*)events[i].data.ptr;
-                if (events[i].data.fd == conn->client_fd) {
-                    handle_client_event(listener, conn, events[i].events);
-                } else if (events[i].data.fd == conn->backend_fd) {
-                    handle_backend_event(listener, conn, events[i].events);
-                }
+            } else if (ctx->type == EVENT_TYPE_CLIENT && ctx->conn) {
+                handle_client_event(listener, ctx->conn, events[i].events);
+            } else if (ctx->type == EVENT_TYPE_BACKEND && ctx->conn) {
+                handle_backend_event(listener, ctx->conn, events[i].events);
             }
         }
         
@@ -436,6 +538,8 @@ int listener_run(listener_t *listener) {
             conn_t *conn = *conn_ptr;
             
             if (conn->state == CONN_STATE_DONE || conn->state == CONN_STATE_ERROR) {
+                conn_release_backend(conn);
+                
                 if (conn->client_fd >= 0) {
                     epoll_ctl(listener->epoll_fd, EPOLL_CTL_DEL, conn->client_fd, NULL);
                 }

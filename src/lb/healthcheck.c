@@ -87,15 +87,15 @@ static void* healthcheck_thread(void *arg) {
             int result = check_backend(backend->host, backend->port, hc->timeout_ms);
             
             if (result > 0) {
-                if (!backend->alive) {
+                int prev_alive = atomic_exchange(&backend->alive, 1);
+                if (!prev_alive) {
                     LOG_INFO("Backend %s:%d is UP", backend->host, backend->port);
                 }
-                backend->alive = 1;
             } else {
-                if (backend->alive) {
+                int prev_alive = atomic_exchange(&backend->alive, 0);
+                if (prev_alive) {
                     LOG_WARN("Backend %s:%d is DOWN", backend->host, backend->port);
                 }
-                backend->alive = 0;
             }
         }
         

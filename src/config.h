@@ -2,6 +2,7 @@
 #define CONFIG_H
 
 #include <stdint.h>
+#include <stdatomic.h>
 
 #define MAX_BACKENDS 32
 #define MAX_HOST_LEN 64
@@ -10,7 +11,7 @@
 typedef struct {
     char host[MAX_HOST_LEN];
     uint16_t port;
-    int alive;
+    atomic_int alive;
     uint32_t connections;
 } backend_t;
 

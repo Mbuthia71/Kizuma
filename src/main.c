@@ -10,11 +10,13 @@
 #include "lb/healthcheck.h"
 #include "util/log.h"
 
-static volatile int running = 1;
+static listener_t *g_listener = NULL;
 
 static void signal_handler(int sig) {
     (void)sig;
-    running = 0;
+    if (g_listener) {
+        listener_stop(g_listener);
+    }
 }
 
 static void print_usage(const char *prog_name) {
@@ -103,8 +105,8 @@ int main(int argc, char *argv[]) {
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
     
-    listener_t *listener = listener_create(config->listen_host, config->listen_port, lb_state);
-    if (!listener) {
+    g_listener = listener_create(config->listen_host, config->listen_port, lb_state);
+    if (!g_listener) {
         LOG_ERROR("Failed to create listener");
         healthcheck_stop(hc);
         healthcheck_destroy(hc);
@@ -117,12 +119,12 @@ int main(int argc, char *argv[]) {
     LOG_INFO("Configured %d backend(s)", config_get_backend_count(config));
     LOG_INFO("Load balancing strategy: round-robin");
     
-    int result = listener_run(listener);
+    int result = listener_run(g_listener);
     
     LOG_INFO("Shutting down...");
     healthcheck_stop(hc);
     healthcheck_destroy(hc);
-    listener_destroy(listener);
+    listener_destroy(g_listener);
     lb_state_destroy(lb_state);
     config_destroy(config);
     

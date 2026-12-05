@@ -1,4 +1,5 @@
 #include "conn.h"
+#include "../config.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -26,6 +27,14 @@ conn_t* conn_create(int client_fd) {
     conn->body_bytes_written = 0;
     conn->events = 0;
     conn->next = NULL;
+    
+    conn->client_write_offset = 0;
+    conn->backend_write_offset = 0;
+    conn->client_needs_write = false;
+    conn->backend_needs_write = false;
+    
+    conn->backend_index = -1;
+    conn->lb_state = NULL;
     
     return conn;
 }
@@ -71,4 +80,27 @@ bool conn_has_client_data(conn_t *conn) {
 
 bool conn_has_backend_data(conn_t *conn) {
     return ring_buffer_read_available(&conn->backend_read_buf) > 0;
+}
+
+void conn_release_backend(conn_t *conn) {
+    if (!conn || conn->backend_index < 0 || !conn->lb_state) {
+        return;
+    }
+    
+    if (conn->lb_state->strategy && conn->lb_state->strategy_data) {
+        typedef struct {
+            int *conns;
+        } lc_data_t;
+        
+        lc_data_t *data = conn->lb_state->strategy_data;
+        int backend_count = config_get_backend_count(conn->lb_state->config);
+        
+        if (conn->backend_index < backend_count && data->conns) {
+            if (data->conns[conn->backend_index] > 0) {
+                data->conns[conn->backend_index]--;
+            }
+        }
+    }
+    
+    conn->backend_index = -1;
 }
