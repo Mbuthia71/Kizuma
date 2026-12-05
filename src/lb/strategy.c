@@ -97,11 +97,17 @@ static void rr_destroy(lb_state_t *state) {
     }
 }
 
+static void rr_release(lb_state_t *state, int backend_index) {
+    (void)state;
+    (void)backend_index;
+}
+
 lb_strategy_t* lb_round_robin_strategy(void) {
     static lb_strategy_t strategy = {
         .pick = rr_pick,
         .mark_down = rr_mark_down,
         .mark_up = rr_mark_up,
+        .release = rr_release,
         .destroy = rr_destroy
     };
     return &strategy;
@@ -174,11 +180,27 @@ static void lc_destroy(lb_state_t *state) {
     }
 }
 
+static void lc_release(lb_state_t *state, int backend_index) {
+    if (!state->strategy_data) {
+        return;
+    }
+    
+    lc_data_t *data = state->strategy_data;
+    int backend_count = config_get_backend_count(state->config);
+    
+    if (backend_index >= 0 && backend_index < backend_count && data->conns) {
+        if (data->conns[backend_index] > 0) {
+            data->conns[backend_index]--;
+        }
+    }
+}
+
 lb_strategy_t* lb_least_conn_strategy(void) {
     static lb_strategy_t strategy = {
         .pick = lc_pick,
         .mark_down = lc_mark_down,
         .mark_up = lc_mark_up,
+        .release = lc_release,
         .destroy = lc_destroy
     };
     return &strategy;

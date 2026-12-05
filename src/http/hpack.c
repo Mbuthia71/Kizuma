@@ -195,39 +195,39 @@ int hpack_encode_string(hpack_context_t *ctx, uint8_t *buf, size_t buf_len, cons
     return len_bytes + str_len;
 }
 
-int hpack_decode_string(hpack_context_t *ctx, const uint8_t *data, size_t data_len, char *str, size_t str_len) {
+int hpack_decode_string(hpack_context_t *ctx, const uint8_t *data, size_t data_len, char *str, size_t str_buf_len) {
     (void)ctx;
     
-    if (!data || data_len == 0 || !str || str_len == 0) {
+    if (!data || data_len == 0 || !str || str_buf_len == 0) {
         return -1;
     }
     
     bool huffman = (data[0] & 0x80) != 0;
-    uint32_t str_len;
+    uint32_t decoded_len;
     
-    int len_bytes = hpack_decode_integer(data, data_len, 7, &str_len);
+    int len_bytes = hpack_decode_integer(data, data_len, 7, &decoded_len);
     if (len_bytes < 0) {
         return -1;
     }
     
-    if ((size_t)len_bytes + str_len > data_len) {
+    if ((size_t)len_bytes + decoded_len > data_len) {
         return -1;
     }
     
-    if (str_len >= str_len) {
+    if (decoded_len >= str_buf_len) {
         return -1;
     }
     
     if (huffman) {
         LOG_DEBUG("Huffman encoding not implemented, copying raw");
-        memcpy(str, data + len_bytes, str_len);
+        memcpy(str, data + len_bytes, decoded_len);
     } else {
-        memcpy(str, data + len_bytes, str_len);
+        memcpy(str, data + len_bytes, decoded_len);
     }
     
-    str[str_len] = '\0';
+    str[decoded_len] = '\0';
     
-    return len_bytes + str_len;
+    return len_bytes + decoded_len;
 }
 
 int hpack_encode_header(hpack_context_t *ctx, uint8_t *buf, size_t buf_len, const char *name, const char *value, bool indexed) {

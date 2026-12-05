@@ -1,6 +1,6 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -O2 -g -std=c11 -D_GNU_SOURCE
-LDFLAGS = -lpthread
+LDFLAGS = -lpthread -lssl -lcrypto
 
 SRC_DIR = src
 BUILD_DIR = build
@@ -10,13 +10,18 @@ SRCS = $(SRC_DIR)/main.c \
        $(SRC_DIR)/config.c \
        $(SRC_DIR)/net/listener.c \
        $(SRC_DIR)/net/conn.c \
+       $(SRC_DIR)/net/conn_pool.c \
+       $(SRC_DIR)/net/tls.c \
        $(SRC_DIR)/http/parser.c \
        $(SRC_DIR)/http/keepalive.c \
+       $(SRC_DIR)/http/http2.c \
+       $(SRC_DIR)/http/hpack.c \
        $(SRC_DIR)/lb/strategy.c \
        $(SRC_DIR)/lb/healthcheck.c \
        $(SRC_DIR)/ratelimit/token_bucket.c \
        $(SRC_DIR)/util/ring_buffer.c \
-       $(SRC_DIR)/util/log.c
+       $(SRC_DIR)/util/log.c \
+       $(SRC_DIR)/util/slab.c
 
 OBJS = $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 

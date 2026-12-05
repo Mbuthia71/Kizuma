@@ -18,6 +18,7 @@ size_t ring_buffer_read_available(ring_buffer_t *rb);
 size_t ring_buffer_write_available(ring_buffer_t *rb);
 size_t ring_buffer_read(ring_buffer_t *rb, char *dst, size_t len);
 size_t ring_buffer_write(ring_buffer_t *rb, const char *src, size_t len);
+size_t ring_buffer_peek(ring_buffer_t *rb, size_t offset, char *dst, size_t len);
 void ring_buffer_reset(ring_buffer_t *rb);
 
 #endif

@@ -8,12 +8,14 @@ typedef struct lb_state lb_state_t;
 typedef struct backend* (*lb_pick_fn)(lb_state_t*);
 typedef void (*lb_mark_down_fn)(lb_state_t*, struct backend*);
 typedef void (*lb_mark_up_fn)(lb_state_t*, struct backend*);
+typedef void (*lb_release_fn)(lb_state_t*, int backend_index);
 typedef void (*lb_destroy_fn)(lb_state_t*);
 
 typedef struct {
     lb_pick_fn pick;
     lb_mark_down_fn mark_down;
     lb_mark_up_fn mark_up;
+    lb_release_fn release;
     lb_destroy_fn destroy;
 } lb_strategy_t;
 

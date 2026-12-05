@@ -62,7 +62,7 @@ static slab_t* slab_create(size_t obj_size) {
     return slab;
 }
 
-static void slab_destroy(slab_t *slab) {
+static void slab_destroy_page(slab_t *slab) {
     if (!slab) {
         return;
     }
@@ -87,7 +87,7 @@ void slab_destroy(slab_allocator_t *alloc) {
         slab_t *slab = alloc->classes[i].slabs;
         while (slab) {
             slab_t *next = slab->next;
-            slab_destroy(slab);
+            slab_destroy_page(slab);
             slab = next;
         }
     }

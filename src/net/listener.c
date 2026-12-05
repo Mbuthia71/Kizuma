@@ -1,6 +1,7 @@
 #include "listener.h"
 #include "../util/log.h"
 #include "../http/parser.h"
+#include "../config.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -406,9 +407,8 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
             size_t copied = 0;
             for (size_t i = 0; i < peek_len; i++) {
                 char c;
-                ring_buffer_read(&conn->client_read_buf, &c, 1);
+                ring_buffer_peek(&conn->client_read_buf, i, &c, 1);
                 peek_buf[copied++] = c;
-                ring_buffer_write(&conn->client_write_buf, &c, 1);
             }
             
             size_t bytes_consumed = 0;
@@ -416,6 +416,11 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
             
             if (result == HTTP_PARSE_OK) {
                 LOG_DEBUG("Parsed request: %s %s", conn->request.method, conn->request.path);
+                
+                for (size_t i = 0; i < bytes_consumed; i++) {
+                    char c;
+                    ring_buffer_read(&conn->client_read_buf, &c, 1);
+                }
                 
                 struct backend *backend = lb_pick_backend(listener->lb_state);
                 if (!backend) {
@@ -500,24 +505,34 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
                     to_read = sizeof(buf);
                 }
                 
-                size_t n = ring_buffer_read(&conn->client_read_buf, buf, to_read);
-                ssize_t sent = write(conn->backend_fd, buf, n);
-                
-                if (sent < 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                        ring_buffer_write(&conn->client_read_buf, buf, n);
-                        conn->backend_needs_write = true;
-                    } else {
-                        LOG_ERROR("Write error on backend fd %d: %s", conn->backend_fd, strerror(errno));
-                        conn->state = CONN_STATE_ERROR;
-                    }
-                } else if ((size_t)sent < n) {
-                    ring_buffer_write(&conn->client_read_buf, buf + sent, n - sent);
-                    conn->backend_needs_write = true;
-                    LOG_DEBUG("Partial write to backend fd %d: %zd/%zu bytes", conn->backend_fd, sent, n);
-                } else {
+                size_t available = to_read - conn->client_write_offset;
+                if (available == 0) {
+                    conn->client_write_offset = 0;
+                    char c;
+                    ring_buffer_read(&conn->client_read_buf, &c, to_read);
+                    conn->state = CONN_STATE_WAITING_BACKEND_RESPONSE;
                     conn->backend_needs_write = false;
-                    LOG_DEBUG("Wrote %zd bytes to backend fd %d", sent, conn->backend_fd);
+                } else {
+                    size_t n = available > sizeof(buf) ? sizeof(buf) : available;
+                    ring_buffer_peek(&conn->client_read_buf, conn->client_write_offset, buf, n);
+                    ssize_t sent = write(conn->backend_fd, buf, n);
+                    
+                    if (sent < 0) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            conn->backend_needs_write = true;
+                        } else {
+                            LOG_ERROR("Write error on backend fd %d: %s", conn->backend_fd, strerror(errno));
+                            conn->state = CONN_STATE_ERROR;
+                        }
+                    } else if ((size_t)sent < n) {
+                        conn->client_write_offset += sent;
+                        conn->backend_needs_write = true;
+                        LOG_DEBUG("Partial write to backend fd %d: %zd/%zu bytes", conn->backend_fd, sent, n);
+                    } else {
+                        conn->client_write_offset += sent;
+                        conn->backend_needs_write = false;
+                        LOG_DEBUG("Wrote %zd bytes to backend fd %d", sent, conn->backend_fd);
+                    }
                 }
             } else {
                 conn->state = CONN_STATE_WAITING_BACKEND_RESPONSE;
@@ -529,24 +544,33 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
                 to_read = sizeof(buf);
             }
             
-            size_t n = ring_buffer_read(&conn->backend_read_buf, buf, to_read);
-            ssize_t sent = write(conn->client_fd, buf, n);
-            
-            if (sent < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    ring_buffer_write(&conn->backend_read_buf, buf, n);
-                    conn->client_needs_write = true;
-                } else {
-                    LOG_ERROR("Write error on client fd %d: %s", conn->client_fd, strerror(errno));
-                    conn->state = CONN_STATE_ERROR;
-                }
-            } else if ((size_t)sent < n) {
-                ring_buffer_write(&conn->backend_read_buf, buf + sent, n - sent);
-                conn->client_needs_write = true;
-                LOG_DEBUG("Partial write to client fd %d: %zd/%zu bytes", conn->client_fd, sent, n);
-            } else {
+            size_t available = to_read - conn->backend_write_offset;
+            if (available == 0) {
+                conn->backend_write_offset = 0;
+                char c;
+                ring_buffer_read(&conn->backend_read_buf, &c, to_read);
                 conn->client_needs_write = false;
-                LOG_DEBUG("Wrote %zd bytes to client fd %d", sent, conn->client_fd);
+            } else {
+                size_t n = available > sizeof(buf) ? sizeof(buf) : available;
+                ring_buffer_peek(&conn->backend_read_buf, conn->backend_write_offset, buf, n);
+                ssize_t sent = write(conn->client_fd, buf, n);
+                
+                if (sent < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        conn->client_needs_write = true;
+                    } else {
+                        LOG_ERROR("Write error on client fd %d: %s", conn->client_fd, strerror(errno));
+                        conn->state = CONN_STATE_ERROR;
+                    }
+                } else if ((size_t)sent < n) {
+                    conn->backend_write_offset += sent;
+                    conn->client_needs_write = true;
+                    LOG_DEBUG("Partial write to client fd %d: %zd/%zu bytes", conn->client_fd, sent, n);
+                } else {
+                    conn->backend_write_offset += sent;
+                    conn->client_needs_write = false;
+                    LOG_DEBUG("Wrote %zd bytes to client fd %d", sent, conn->client_fd);
+                }
             }
         }
     }
@@ -599,9 +623,8 @@ static void handle_backend_event(listener_t *listener, conn_t *conn, uint32_t ev
             size_t copied = 0;
             for (size_t i = 0; i < peek_len; i++) {
                 char c;
-                ring_buffer_read(&conn->backend_read_buf, &c, 1);
+                ring_buffer_peek(&conn->backend_read_buf, i, &c, 1);
                 peek_buf[copied++] = c;
-                ring_buffer_write(&conn->backend_write_buf, &c, 1);
             }
             
             size_t bytes_consumed = 0;
@@ -609,6 +632,12 @@ static void handle_backend_event(listener_t *listener, conn_t *conn, uint32_t ev
             
             if (result == HTTP_PARSE_OK) {
                 LOG_DEBUG("Parsed response: %d %s", conn->response.status_code, conn->response.reason);
+                
+                for (size_t i = 0; i < bytes_consumed; i++) {
+                    char c;
+                    ring_buffer_read(&conn->backend_read_buf, &c, 1);
+                }
+                
                 conn->state = CONN_STATE_READING_RESPONSE_BODY;
             } else if (result == HTTP_PARSE_ERROR) {
                 LOG_ERROR("HTTP response parse error");
@@ -625,24 +654,34 @@ static void handle_backend_event(listener_t *listener, conn_t *conn, uint32_t ev
                 to_read = sizeof(buf);
             }
             
-            size_t n = ring_buffer_read(&conn->client_read_buf, buf, to_read);
-            ssize_t sent = write(conn->backend_fd, buf, n);
-            
-            if (sent < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    ring_buffer_write(&conn->client_read_buf, buf, n);
-                    conn->backend_needs_write = true;
-                } else {
-                    LOG_ERROR("Write error on backend fd %d: %s", conn->backend_fd, strerror(errno));
-                    conn->state = CONN_STATE_ERROR;
-                }
-            } else if ((size_t)sent < n) {
-                ring_buffer_write(&conn->client_read_buf, buf + sent, n - sent);
-                conn->backend_needs_write = true;
-                LOG_DEBUG("Partial write to backend fd %d: %zd/%zu bytes", conn->backend_fd, sent, n);
-            } else {
+            size_t available = to_read - conn->client_write_offset;
+            if (available == 0) {
+                conn->client_write_offset = 0;
+                char c;
+                ring_buffer_read(&conn->client_read_buf, &c, to_read);
+                conn->state = CONN_STATE_WAITING_BACKEND_RESPONSE;
                 conn->backend_needs_write = false;
-                LOG_DEBUG("Wrote %zd bytes to backend fd %d", sent, conn->backend_fd);
+            } else {
+                size_t n = available > sizeof(buf) ? sizeof(buf) : available;
+                ring_buffer_peek(&conn->client_read_buf, conn->client_write_offset, buf, n);
+                ssize_t sent = write(conn->backend_fd, buf, n);
+                
+                if (sent < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        conn->backend_needs_write = true;
+                    } else {
+                        LOG_ERROR("Write error on backend fd %d: %s", conn->backend_fd, strerror(errno));
+                        conn->state = CONN_STATE_ERROR;
+                    }
+                } else if ((size_t)sent < n) {
+                    conn->client_write_offset += sent;
+                    conn->backend_needs_write = true;
+                    LOG_DEBUG("Partial write to backend fd %d: %zd/%zu bytes", conn->backend_fd, sent, n);
+                } else {
+                    conn->client_write_offset += sent;
+                    conn->backend_needs_write = false;
+                    LOG_DEBUG("Wrote %zd bytes to backend fd %d", sent, conn->backend_fd);
+                }
             }
         }
     }

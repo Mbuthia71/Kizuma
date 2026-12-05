@@ -12,6 +12,10 @@ void http_response_init(http_response_t *resp) {
 }
 
 static const char* find_line_end(const char *data, size_t len) {
+    if (len < 2) {
+        return NULL;
+    }
+    
     for (size_t i = 0; i < len - 1; i++) {
         if (data[i] == '\r' && data[i + 1] == '\n') {
             return data + i;

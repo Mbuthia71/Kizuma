@@ -32,7 +32,7 @@ void hpack_destroy(hpack_context_t *ctx);
 int hpack_encode_integer(uint8_t *buf, size_t buf_len, uint32_t value, uint8_t prefix_bits);
 int hpack_decode_integer(const uint8_t *data, size_t data_len, uint8_t prefix_bits, uint32_t *value);
 int hpack_encode_string(hpack_context_t *ctx, uint8_t *buf, size_t buf_len, const char *str, bool huffman);
-int hpack_decode_string(hpack_context_t *ctx, const uint8_t *data, size_t data_len, char *str, size_t str_len);
+int hpack_decode_string(hpack_context_t *ctx, const uint8_t *data, size_t data_len, char *str, size_t str_buf_len);
 int hpack_encode_header(hpack_context_t *ctx, uint8_t *buf, size_t buf_len, const char *name, const char *value, bool indexed);
 int hpack_decode_header(hpack_context_t *ctx, const uint8_t *data, size_t data_len, char *name, size_t name_len, char *value, size_t value_len);
 void hpack_set_max_table_size(hpack_context_t *ctx, size_t max_size);

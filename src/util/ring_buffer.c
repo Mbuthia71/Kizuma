@@ -58,6 +58,26 @@ size_t ring_buffer_write(ring_buffer_t *rb, const char *src, size_t len) {
     return to_write;
 }
 
+size_t ring_buffer_peek(ring_buffer_t *rb, size_t offset, char *dst, size_t len) {
+    if (len == 0 || rb->count == 0 || offset >= rb->count) {
+        return 0;
+    }
+
+    size_t available = rb->count - offset;
+    size_t to_peek = len > available ? available : len;
+    size_t read_pos = (rb->tail + offset) % RING_BUFFER_SIZE;
+    size_t first_part = RING_BUFFER_SIZE - read_pos;
+
+    if (to_peek <= first_part) {
+        memcpy(dst, rb->data + read_pos, to_peek);
+    } else {
+        memcpy(dst, rb->data + read_pos, first_part);
+        memcpy(dst + first_part, rb->data, to_peek - first_part);
+    }
+
+    return to_peek;
+}
+
 void ring_buffer_reset(ring_buffer_t *rb) {
     rb->head = 0;
     rb->tail = 0;

@@ -8,6 +8,7 @@
 #include "../http/keepalive.h"
 #include "../http/http2.h"
 #include "tls.h"
+#include "../lb/strategy.h"
 
 typedef enum {
     EVENT_TYPE_LISTENER,
