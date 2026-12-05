@@ -6,6 +6,8 @@
 #include "../util/ring_buffer.h"
 #include "../http/parser.h"
 #include "../http/keepalive.h"
+#include "../http/http2.h"
+#include "tls.h"
 
 typedef enum {
     EVENT_TYPE_LISTENER,
@@ -22,6 +24,10 @@ typedef enum {
     CONN_STATE_READING_HEADERS,
     CONN_STATE_READING_BODY,
     CONN_STATE_CONNECTING_BACKEND,
+    CONN_STATE_TLS_HANDSHAKE,
+    CONN_STATE_HTTP2_PREFACE,
+    CONN_STATE_HTTP2_SETTINGS,
+    CONN_STATE_HTTP2_STREAMING,
     CONN_STATE_FORWARDING,
     CONN_STATE_WAITING_BACKEND_RESPONSE,
     CONN_STATE_READING_RESPONSE_HEADERS,
@@ -63,6 +69,18 @@ struct conn {
     
     int backend_index;
     lb_state_t *lb_state;
+    bool pooled_backend;
+    
+    SSL *client_ssl;
+    SSL *backend_ssl;
+    tls_handshake_state_t tls_state;
+    bool tls_enabled;
+    
+    bool http2_enabled;
+    http2_connection_t http2_conn;
+    uint8_t http2_frame_buffer[HTTP2_MAX_FRAME_SIZE + 9];
+    size_t http2_frame_offset;
+    size_t http2_frame_expected;
     
     conn_t *next;
 };

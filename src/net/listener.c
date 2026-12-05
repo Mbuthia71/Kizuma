@@ -21,6 +21,8 @@ struct listener {
     uint16_t port;
     conn_t *conn_list;
     lb_state_t *lb_state;
+    conn_pool_t *conn_pool;
+    tls_config_t *tls_config;
     volatile bool running;
 };
 
@@ -43,6 +45,16 @@ listener_t* listener_create(const char *host, uint16_t port, lb_state_t *lb_stat
     listener->conn_list = NULL;
     listener->lb_state = lb_state;
     listener->running = true;
+    listener->tls_config = NULL;
+    
+    listener->conn_pool = conn_pool_create(lb_state->config);
+    if (!listener->conn_pool) {
+        LOG_ERROR("Failed to create connection pool");
+        close(listener->listen_fd);
+        close(listener->epoll_fd);
+        free(listener);
+        return NULL;
+    }
     
     listener->listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (listener->listen_fd < 0) {
@@ -120,6 +132,14 @@ void listener_destroy(listener_t *listener) {
         conn = next;
     }
     
+    if (listener->conn_pool) {
+        conn_pool_destroy(listener->conn_pool);
+    }
+    
+    if (listener->tls_config) {
+        tls_config_destroy(listener->tls_config);
+    }
+    
     if (listener->epoll_fd >= 0) {
         close(listener->epoll_fd);
     }
@@ -140,6 +160,32 @@ void listener_stop(listener_t *listener) {
         return;
     }
     listener->running = false;
+}
+
+conn_pool_t* listener_get_pool(listener_t *listener) {
+    if (!listener) {
+        return NULL;
+    }
+    return listener->conn_pool;
+}
+
+int listener_enable_tls(listener_t *listener, const char *cert_path, const char *key_path) {
+    if (!listener) {
+        return -1;
+    }
+    
+    if (listener->tls_config) {
+        LOG_WARN("TLS already enabled");
+        return -1;
+    }
+    
+    listener->tls_config = tls_config_create(cert_path, key_path);
+    if (!listener->tls_config) {
+        return -1;
+    }
+    
+    LOG_INFO("TLS enabled on listener");
+    return 0;
 }
 
 static void handle_accept(listener_t *listener) {
@@ -170,6 +216,20 @@ static void handle_accept(listener_t *listener) {
         }
         
         conn->lb_state = listener->lb_state;
+        
+        if (listener->tls_config) {
+            conn->client_ssl = tls_ssl_create(listener->tls_config, client_fd, true);
+            if (!conn->client_ssl) {
+                LOG_ERROR("Failed to create SSL object");
+                close(client_fd);
+                free(conn);
+                continue;
+            }
+            conn->tls_enabled = true;
+            conn->tls_state = TLS_HANDSHAKE_IN_PROGRESS;
+            conn->state = CONN_STATE_TLS_HANDSHAKE;
+        }
+        
         conn->client_ctx.type = EVENT_TYPE_CLIENT;
         conn->client_ctx.conn = conn;
         
@@ -191,8 +251,14 @@ static void handle_accept(listener_t *listener) {
     }
 }
 
-static int connect_to_backend(struct backend *backend) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+static int connect_to_backend(listener_t *listener, struct backend *backend, conn_t *conn) {
+    int fd = conn_pool_get(listener->conn_pool, backend);
+    if (fd >= 0) {
+        conn->pooled_backend = true;
+        return fd;
+    }
+    
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         return -1;
     }
@@ -213,16 +279,50 @@ static int connect_to_backend(struct backend *backend) {
         }
     }
     
+    conn->pooled_backend = false;
     return fd;
 }
 
 static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t events) {
+    if (conn->state == CONN_STATE_TLS_HANDSHAKE) {
+        if (events & (EPOLLIN | EPOLLOUT)) {
+            int ret = tls_do_handshake(conn->client_ssl, &conn->tls_state);
+            
+            if (conn->tls_state == TLS_HANDSHAKE_COMPLETE) {
+                LOG_INFO("TLS handshake completed (fd=%d)", conn->client_fd);
+                conn->state = CONN_STATE_READING_HEADERS;
+            } else if (conn->tls_state == TLS_HANDSHAKE_FAILED) {
+                LOG_ERROR("TLS handshake failed (fd=%d)", conn->client_fd);
+                conn->state = CONN_STATE_ERROR;
+            } else if (ret == SSL_ERROR_WANT_READ) {
+                struct epoll_event ev;
+                ev.events = EPOLLIN | EPOLLET;
+                ev.data.ptr = &conn->client_ctx;
+                epoll_ctl(listener->epoll_fd, EPOLL_CTL_MOD, conn->client_fd, &ev);
+            } else if (ret == SSL_ERROR_WANT_WRITE) {
+                struct epoll_event ev;
+                ev.events = EPOLLOUT | EPOLLET;
+                ev.data.ptr = &conn->client_ctx;
+                epoll_ctl(listener->epoll_fd, EPOLL_CTL_MOD, conn->client_fd, &ev);
+            }
+        }
+        return;
+    }
+    
     if (events & EPOLLIN) {
         char buf[4096];
         ssize_t total_read = 0;
         
         while (1) {
-            ssize_t n = read(conn->client_fd, buf, sizeof(buf));
+            ssize_t n;
+            if (conn->tls_enabled && conn->client_ssl) {
+                n = tls_read(conn->client_ssl, buf, sizeof(buf));
+                if (n == SSL_ERROR_WANT_READ || n == SSL_ERROR_WANT_WRITE) {
+                    break;
+                }
+            } else {
+                n = read(conn->client_fd, buf, sizeof(buf));
+            }
             
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -238,11 +338,61 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
             }
             
             total_read += n;
-            size_t written = ring_buffer_write(&conn->client_read_buf, buf, n);
-            LOG_DEBUG("Read %zd bytes from client fd %d (wrote %zu to buffer)", n, conn->client_fd, written);
             
-            if (written < (size_t)n) {
-                LOG_WARN("Client read buffer full, data dropped");
+            if (conn->state == CONN_STATE_READING_HEADERS && !conn->http2_enabled) {
+                int preface_check = http2_parse_preface((const uint8_t*)buf, n);
+                if (preface_check > 0) {
+                    conn->http2_enabled = true;
+                    conn->state = CONN_STATE_HTTP2_PREFACE;
+                    conn->http2_conn.preface_received = true;
+                    LOG_INFO("Detected HTTP/2 on client fd %d", conn->client_fd);
+                    conn->state = CONN_STATE_HTTP2_SETTINGS;
+                }
+            }
+            
+            if (conn->http2_enabled) {
+                size_t to_copy = n;
+                if (conn->http2_frame_offset + to_copy > sizeof(conn->http2_frame_buffer)) {
+                    to_copy = sizeof(conn->http2_frame_buffer) - conn->http2_frame_offset;
+                }
+                memcpy(conn->http2_frame_buffer + conn->http2_frame_offset, buf, to_copy);
+                conn->http2_frame_offset += to_copy;
+                
+                while (conn->http2_frame_offset >= 9) {
+                    http2_frame_header_t header;
+                    http2_parse_frame_header(conn->http2_frame_buffer, &header);
+                    size_t frame_len = http2_frame_length(&header);
+                    
+                    if (conn->http2_frame_offset >= 9 + frame_len) {
+                        if (header.type == HTTP2_FRAME_SETTINGS) {
+                            http2_handle_settings_frame(&conn->http2_conn, &header, conn->http2_frame_buffer + 9);
+                            LOG_DEBUG("Processed HTTP/2 SETTINGS frame");
+                        } else if (header.type == HTTP2_FRAME_WINDOW_UPDATE) {
+                            http2_handle_window_update(&conn->http2_conn, &header, conn->http2_frame_buffer + 9);
+                        } else if (header.type == HTTP2_FRAME_HEADERS) {
+                            http2_stream_t *stream = http2_stream_get(&conn->http2_conn, header.stream_id);
+                            if (!stream) {
+                                stream = http2_stream_create(&conn->http2_conn, header.stream_id);
+                            }
+                            if (stream) {
+                                http2_stream_transition(stream, HTTP2_STREAM_OPEN);
+                            }
+                        }
+                        
+                        memmove(conn->http2_frame_buffer, conn->http2_frame_buffer + 9 + frame_len, 
+                                conn->http2_frame_offset - 9 - frame_len);
+                        conn->http2_frame_offset -= 9 + frame_len;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                size_t written = ring_buffer_write(&conn->client_read_buf, buf, n);
+                LOG_DEBUG("Read %zd bytes from client fd %d (wrote %zu to buffer)", n, conn->client_fd, written);
+                
+                if (written < (size_t)n) {
+                    LOG_WARN("Client read buffer full, data dropped");
+                }
             }
         }
         
@@ -282,7 +432,7 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
                     }
                 }
                 
-                conn->backend_fd = connect_to_backend(backend);
+                conn->backend_fd = connect_to_backend(listener, backend, conn);
                 if (conn->backend_fd < 0) {
                     LOG_ERROR("Failed to connect to backend %s:%d", backend->host, backend->port);
                     lb_mark_backend_down(listener->lb_state, backend);
@@ -545,6 +695,14 @@ int listener_run(listener_t *listener) {
                 }
                 if (conn->backend_fd >= 0) {
                     epoll_ctl(listener->epoll_fd, EPOLL_CTL_DEL, conn->backend_fd, NULL);
+                    
+                    if (conn->pooled_backend && conn->backend_index >= 0) {
+                        struct backend *backend = config_get_backend(listener->lb_state->config, conn->backend_index);
+                        if (backend) {
+                            conn_pool_return(listener->conn_pool, backend, conn->backend_fd);
+                            conn->backend_fd = -1;
+                        }
+                    }
                 }
                 *conn_ptr = conn->next;
                 conn_destroy(conn);

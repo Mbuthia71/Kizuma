@@ -35,6 +35,17 @@ conn_t* conn_create(int client_fd) {
     
     conn->backend_index = -1;
     conn->lb_state = NULL;
+    conn->pooled_backend = false;
+    
+    conn->client_ssl = NULL;
+    conn->backend_ssl = NULL;
+    conn->tls_state = TLS_HANDSHAKE_NONE;
+    conn->tls_enabled = false;
+    
+    conn->http2_enabled = false;
+    http2_connection_init(&conn->http2_conn);
+    conn->http2_frame_offset = 0;
+    conn->http2_frame_expected = 0;
     
     return conn;
 }
@@ -42,6 +53,14 @@ conn_t* conn_create(int client_fd) {
 void conn_destroy(conn_t *conn) {
     if (!conn) {
         return;
+    }
+    
+    if (conn->client_ssl) {
+        tls_ssl_destroy(conn->client_ssl);
+    }
+    
+    if (conn->backend_ssl) {
+        tls_ssl_destroy(conn->backend_ssl);
     }
     
     if (conn->client_fd >= 0) {
