@@ -114,14 +114,17 @@ lb_strategy_t* lb_round_robin_strategy(void) {
 }
 
 typedef struct {
-    int *conns;
+    atomic_int *conns;
 } lc_data_t;
 
 static struct backend* lc_pick(lb_state_t *state) {
     if (!state->strategy_data) {
         int backend_count = config_get_backend_count(state->config);
         lc_data_t *data = calloc(1, sizeof(lc_data_t));
-        data->conns = calloc(backend_count, sizeof(int));
+        data->conns = calloc(backend_count, sizeof(atomic_int));
+        for (int i = 0; i < backend_count; i++) {
+            atomic_init(&data->conns[i], 0);
+        }
         state->strategy_data = data;
     }
     
@@ -142,7 +145,7 @@ static struct backend* lc_pick(lb_state_t *state) {
             continue;
         }
         
-        int conns = data->conns[i];
+        int conns = atomic_load(&data->conns[i]);
         if (min_conns == -1 || conns < min_conns) {
             min_conns = conns;
             best = backend;
@@ -151,7 +154,7 @@ static struct backend* lc_pick(lb_state_t *state) {
     }
     
     if (best && best_index >= 0) {
-        data->conns[best_index]++;
+        atomic_fetch_add(&data->conns[best_index], 1);
     }
     
     return best;
@@ -189,8 +192,9 @@ static void lc_release(lb_state_t *state, int backend_index) {
     int backend_count = config_get_backend_count(state->config);
     
     if (backend_index >= 0 && backend_index < backend_count && data->conns) {
-        if (data->conns[backend_index] > 0) {
-            data->conns[backend_index]--;
+        int current = atomic_load(&data->conns[backend_index]);
+        if (current > 0) {
+            atomic_fetch_sub(&data->conns[backend_index], 1);
         }
     }
 }

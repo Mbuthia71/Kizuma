@@ -107,6 +107,14 @@ static int parse_header(const char *line, size_t len, http_header_t *header) {
 }
 
 http_parse_result_t http_parse_request(const char *data, size_t len, http_request_t *req, size_t *bytes_consumed) {
+    // Basic bounds check
+    if (!data || len == 0 || len > 65536) {
+        return HTTP_PARSE_ERROR;
+    }
+    if (!req || !bytes_consumed) {
+        return HTTP_PARSE_ERROR;
+    }
+    
     const char *data_end = data + len;
     const char *line_start = data;
     
@@ -162,6 +170,14 @@ http_parse_result_t http_parse_request(const char *data, size_t len, http_reques
 }
 
 http_parse_result_t http_parse_response(const char *data, size_t len, http_response_t *resp, size_t *bytes_consumed) {
+    // Basic bounds check
+    if (!data || len == 0 || len > 65536) {
+        return HTTP_PARSE_ERROR;
+    }
+    if (!resp || !bytes_consumed) {
+        return HTTP_PARSE_ERROR;
+    }
+    
     const char *data_end = data + len;
     const char *line_start = data;
     

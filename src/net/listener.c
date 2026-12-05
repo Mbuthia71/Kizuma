@@ -25,6 +25,8 @@ struct listener {
     conn_pool_t *conn_pool;
     tls_config_t *tls_config;
     volatile bool running;
+    atomic_int connection_count;
+    uint32_t max_connections;
 };
 
 static int set_nonblocking(int fd) {
@@ -47,12 +49,15 @@ listener_t* listener_create(const char *host, uint16_t port, lb_state_t *lb_stat
     listener->lb_state = lb_state;
     listener->running = true;
     listener->tls_config = NULL;
+    atomic_init(&listener->connection_count, 0);
+    listener->max_connections = lb_state->config->max_connections;
+    
+    listener->listen_fd = -1;
+    listener->epoll_fd = -1;
     
     listener->conn_pool = conn_pool_create(lb_state->config);
     if (!listener->conn_pool) {
         LOG_ERROR("Failed to create connection pool");
-        close(listener->listen_fd);
-        close(listener->epoll_fd);
         free(listener);
         return NULL;
     }
@@ -105,10 +110,20 @@ listener_t* listener_create(const char *host, uint16_t port, lb_state_t *lb_stat
         return NULL;
     }
     
-    static event_context_t listener_ctx = { .type = EVENT_TYPE_LISTENER, .conn = NULL };
+    event_context_t *listener_ctx = calloc(1, sizeof(event_context_t));
+    if (!listener_ctx) {
+        LOG_ERROR("Failed to allocate listener context");
+        close(listener->epoll_fd);
+        close(listener->listen_fd);
+        free(listener);
+        return NULL;
+    }
+    listener_ctx->type = EVENT_TYPE_LISTENER;
+    listener_ctx->conn = NULL;
+    
     struct epoll_event ev;
     ev.events = EPOLLIN | EPOLLET;
-    ev.data.ptr = &listener_ctx;
+    ev.data.ptr = listener_ctx;
     if (epoll_ctl(listener->epoll_fd, EPOLL_CTL_ADD, listener->listen_fd, &ev) < 0) {
         LOG_ERROR("Failed to add listen socket to epoll: %s", strerror(errno));
         close(listener->epoll_fd);
@@ -194,6 +209,18 @@ static void handle_accept(listener_t *listener) {
     socklen_t client_len = sizeof(client_addr);
     
     while (1) {
+        // Check connection limit
+        int current_conns = atomic_load(&listener->connection_count);
+        if (current_conns >= (int)listener->max_connections) {
+            LOG_WARN("Connection limit reached (%d), rejecting new connection", current_conns);
+            // Accept and immediately close to avoid backlog filling
+            int temp_fd = accept(listener->listen_fd, (struct sockaddr*)&client_addr, &client_len);
+            if (temp_fd >= 0) {
+                close(temp_fd);
+            }
+            break;
+        }
+        
         int client_fd = accept(listener->listen_fd, (struct sockaddr*)&client_addr, &client_len);
         if (client_fd < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -246,9 +273,12 @@ static void handle_accept(listener_t *listener) {
         conn->next = listener->conn_list;
         listener->conn_list = conn;
         
+        // Increment connection counter
+        atomic_fetch_add(&listener->connection_count, 1);
+        
         char client_ip[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, sizeof(client_ip));
-        LOG_INFO("Accepted connection from %s:%d (fd=%d)", client_ip, ntohs(client_addr.sin_port), client_fd);
+        LOG_INFO("Accepted connection from %s:%d (fd=%d, total=%d)", client_ip, ntohs(client_addr.sin_port), client_fd, atomic_load(&listener->connection_count));
     }
 }
 
@@ -508,8 +538,9 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
                 size_t available = to_read - conn->client_write_offset;
                 if (available == 0) {
                     conn->client_write_offset = 0;
-                    char c;
-                    ring_buffer_read(&conn->client_read_buf, &c, to_read);
+                    char temp_buf[4096];
+                    size_t to_consume = to_read > sizeof(temp_buf) ? sizeof(temp_buf) : to_read;
+                    ring_buffer_read(&conn->client_read_buf, temp_buf, to_consume);
                     conn->state = CONN_STATE_WAITING_BACKEND_RESPONSE;
                     conn->backend_needs_write = false;
                 } else {
@@ -547,8 +578,9 @@ static void handle_client_event(listener_t *listener, conn_t *conn, uint32_t eve
             size_t available = to_read - conn->backend_write_offset;
             if (available == 0) {
                 conn->backend_write_offset = 0;
-                char c;
-                ring_buffer_read(&conn->backend_read_buf, &c, to_read);
+                char temp_buf[4096];
+                size_t to_consume = to_read > sizeof(temp_buf) ? sizeof(temp_buf) : to_read;
+                ring_buffer_read(&conn->backend_read_buf, temp_buf, to_consume);
                 conn->client_needs_write = false;
             } else {
                 size_t n = available > sizeof(buf) ? sizeof(buf) : available;
@@ -633,10 +665,9 @@ static void handle_backend_event(listener_t *listener, conn_t *conn, uint32_t ev
             if (result == HTTP_PARSE_OK) {
                 LOG_DEBUG("Parsed response: %d %s", conn->response.status_code, conn->response.reason);
                 
-                for (size_t i = 0; i < bytes_consumed; i++) {
-                    char c;
-                    ring_buffer_read(&conn->backend_read_buf, &c, 1);
-                }
+                char temp_buf[8192];
+                size_t to_consume = bytes_consumed > sizeof(temp_buf) ? sizeof(temp_buf) : bytes_consumed;
+                ring_buffer_read(&conn->backend_read_buf, temp_buf, to_consume);
                 
                 conn->state = CONN_STATE_READING_RESPONSE_BODY;
             } else if (result == HTTP_PARSE_ERROR) {
@@ -657,8 +688,9 @@ static void handle_backend_event(listener_t *listener, conn_t *conn, uint32_t ev
             size_t available = to_read - conn->client_write_offset;
             if (available == 0) {
                 conn->client_write_offset = 0;
-                char c;
-                ring_buffer_read(&conn->client_read_buf, &c, to_read);
+                char temp_buf[4096];
+                size_t to_consume = to_read > sizeof(temp_buf) ? sizeof(temp_buf) : to_read;
+                ring_buffer_read(&conn->client_read_buf, temp_buf, to_consume);
                 conn->state = CONN_STATE_WAITING_BACKEND_RESPONSE;
                 conn->backend_needs_write = false;
             } else {
@@ -728,6 +760,9 @@ int listener_run(listener_t *listener) {
             
             if (conn->state == CONN_STATE_DONE || conn->state == CONN_STATE_ERROR) {
                 conn_release_backend(conn);
+                
+                // Decrement connection counter
+                atomic_fetch_sub(&listener->connection_count, 1);
                 
                 if (conn->client_fd >= 0) {
                     epoll_ctl(listener->epoll_fd, EPOLL_CTL_DEL, conn->client_fd, NULL);

@@ -34,7 +34,19 @@ int config_load_file(config_t *config, const char *path) {
     strncpy(config->config_path, path, sizeof(config->config_path) - 1);
     
     char line[512];
+    int line_num = 0;
     while (fgets(line, sizeof(line), fp)) {
+        line_num++;
+        
+        // Check for line truncation
+        size_t line_len = strlen(line);
+        if (line_len > 0 && line[line_len - 1] != '\n' && !feof(fp)) {
+            fprintf(stderr, "Warning: Line %d too long, truncated\n", line_num);
+            // Skip rest of the line
+            int c;
+            while ((c = fgetc(fp)) != '\n' && c != EOF);
+            continue;
+        }
         char *key = line;
         char *value = strchr(line, '=');
         
